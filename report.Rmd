@@ -31,7 +31,7 @@ those of non-veterans of the same age, and do those gaps differ by era?*
 ```{r load}
 # 2024 ACS 1-year PUMS, Virginia person file.
 # These are the columns this analysis uses and the 80 replicate weights.
-raw <- read.csv("data/psam_p51.csv", colClasses = c(SOCP = "character", SERIALNO = "character"))
+raw <- read.csv("data/psam_p51.csv.gz", colClasses = c(SOCP = "character", SERIALNO = "character"))
 
 keep_cols <- c("SERIALNO", "AGEP", "SEX", "RAC1P", "HISP", "SCHL",
                "MIL", "MLPA", "MLPB", "MLPCD", "MLPE", "MLPFG", "MLPHJ", "MLPIK",
@@ -191,7 +191,7 @@ barplot(age_shares, beside = TRUE, legend.text = TRUE,
 
 All of the analysis uses the final sample of `r fmt(nrow(df))` people.
 
-The outcome is the log of yearly wages in 2024 dollars. I used the log because wages are right-skewed and wage differences are usually in percent terms. A coefficient b means about a 100 x (e^b - 1) percent difference in wages. The ACS is not a simple random sample, so I used the person weights (PWGTP) for the estimates and the 80 replicate weights for the standard errors, using the survey package.
+The outcome is the log of yearly wages in 2024 dollars. I used the log because wages are right-skewed and wage differences are usually in percent terms. A coefficient b means roughly a 100 x b percent difference in wages. This is the usual approximation for a log outcome; it is close for small coefficients and a little low for larger ones (the exact version, 100 x (e^b - 1), would put the both-era gap about 4 points higher). The ACS is not a simple random sample, so I used the person weights (PWGTP) for the estimates and the 80 replicate weights for the standard errors, using the survey package.
 
 I tested two kinds of hypotheses at alpha = 0.05 (two-sided). First, for each veteran group, H0: their wages are the same as non-veterans of the same age, sex, and race/ethnicity, and H1: they are different. Second, H0: the post-9/11 and pre-9/11 gaps are the same, and H1: they are different. These are t-tests on the coefficients. A 95% confidence interval that does not include 0 means p < 0.05, so I report both. If I fail to reject H0, that does not prove there is no gap, it just means the data can't tell it apart from 0.
 
@@ -231,7 +231,7 @@ m3 <- svyglm(log_wage ~ group + age_band + sex + race_eth + educ + occ_major + d
              design = des)
 
 # Turn each veteran group's log coefficient into a percent gap with a 95% interval.
-# Percent gap = 100 * (exp(b) - 1); the interval endpoints are transformed the same way.
+# Percent gap is roughly 100 * b (the usual reading for a log outcome); the interval is 100 * the interval for b.
 group_gaps <- function(m, label) {
   rows <- grep("^group", names(coef(m)))
   ci   <- confint(m)[rows, , drop = FALSE]
@@ -239,9 +239,9 @@ group_gaps <- function(m, label) {
   data.frame(model = label,
              group = sub("^group", "", names(coef(m))[rows]),
              b     = coef(m)[rows],
-             pct   = 100 * (exp(coef(m)[rows]) - 1),
-             lo    = 100 * (exp(ci[, 1]) - 1),
-             hi    = 100 * (exp(ci[, 2]) - 1),
+             pct   = 100 * coef(m)[rows],
+             lo    = 100 * ci[, 1],
+             hi    = 100 * ci[, 2],
              p     = p,
              row.names = NULL)
 }
@@ -293,7 +293,7 @@ era_diff <- function(m, design) {
   dfr <- m$df.residual                                  # same degrees of freedom as the model's intervals
   tq <- qt(0.975, dfr)
   e  <- as.numeric(coef(k)); se <- as.numeric(SE(k))
-  c(pct = 100 * (exp(e) - 1), lo = 100 * (exp(e - tq * se) - 1), hi = 100 * (exp(e + tq * se) - 1),
+  c(pct = 100 * e, lo = 100 * (e - tq * se), hi = 100 * (e + tq * se),
     p = 2 * pt(-abs(e / se), dfr))
 }
 d45   <- update(subset(des, age_band == "45-54"), group = droplevels(group))
