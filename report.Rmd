@@ -1,0 +1,403 @@
+---
+title: "Veterans' Wages in Virginia by Service Era"
+author: "Ciaran Canales"
+subtitle: "DATS 6101 Final Project"
+date: "December 2026"
+output:
+  html_document:
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+library(dplyr)
+library(survey)
+library(ggplot2)
+library(knitr)
+
+# Formats numbers
+fmt <- function(x) format(round(x), big.mark = ",", scientific = FALSE)
+```
+
+## 1. The question
+
+*Among Virginia adults aged 25–64 who are U.S. citizens and work full-time, year-round for wages,
+how do the wages of post-9/11, pre-9/11, and both-era veterans compare with 
+those of non-veterans of the same age, and do those gaps differ by era?*
+
+## 2. The data
+
+```{r load}
+# 2024 ACS 1-year PUMS, Virginia person file.
+# These are the columns this analysis uses and the 80 replicate weights.
+raw <- read.csv("data/psam_p51.csv", colClasses = c(SOCP = "character", SERIALNO = "character"))
+
+keep_cols <- c("SERIALNO", "AGEP", "SEX", "RAC1P", "HISP", "SCHL",
+               "MIL", "MLPA", "MLPB", "MLPCD", "MLPE", "MLPFG", "MLPHJ", "MLPIK",
+               "WAGP", "SEMP", "PERNP", "ADJINC", "WKHP", "WKWN",
+               "SOCP", "DIS", "CIT", "PWGTP", paste0("PWGTP", 1:80))
+raw <- raw[, keep_cols]
+```
+
+```{r restrictions}
+# After applying restrictions how many people are left.
+# n = people in the sample (unweighted)
+# pop = Virginians they represent (weighted by PWGTP)
+
+step_count <- function(df, label) {
+  data.frame(Step = label, n = nrow(df), pop = sum(df$PWGTP))
+}
+
+s0 <- raw
+
+# Ages 25 to 64
+s1 <- s0 %>% filter(AGEP >= 25, AGEP <= 64)
+
+# Veterans (2) and never served (4)
+# Drops active duty (1) and Reserve/Guard training only (3)
+s2 <- s1 %>% filter(MIL %in% c(2, 4))
+
+# U.S. citizens only (CIT 5 = not a citizen)
+# Military service offers a fast track to citizenship, so nearly all veterans
+# are citizens; dropping non-citizens gives a like-for-like comparison
+s2c <- s2 %>% filter(CIT != 5)
+
+# Full-time: usually 35+ hours a week
+# Year-round: 50+ weeks in the past 12 months
+s3 <- s2c %>% filter(!is.na(WKHP), WKHP >= 35, !is.na(WKWN), WKWN >= 50)
+
+# Wage earners with no self-employment income
+s4 <- s3 %>% filter(WAGP > 0, SEMP == 0)
+
+# Implied hourly wage of at least $6.00 (half of Virginia's 2024 minimum
+# wage of $12.00); lower values are not plausible for full-time work
+s5 <- s4 %>% filter(as.numeric(WAGP) * (ADJINC / 1e6) / (WKHP * WKWN) >= 6)
+
+# Drops SOC group 55 (military-specific occupations): only 2 people,
+# too few to estimate, and dropping them keeps the same people in every model
+s6 <- s5 %>% filter(!(substr(SOCP, 1, 2) %in% "55"))
+
+steps <- bind_rows(
+  step_count(s0, "All persons in the Virginia file"),
+  step_count(s1, "Aged 25 to 64"),
+  step_count(s2, "Veterans or never served (drop active duty, Reserve/Guard training only)"),
+  step_count(s2c, "U.S. citizens"),
+  step_count(s3, "Full-time, year-round (35+ hours/week, 50+ weeks)"),
+  step_count(s4, "Positive wages, no self-employment income"),
+  step_count(s5, "Implied hourly wage of $6.00 or more"),
+  step_count(s6, "Not in a military-specific occupation (SOC group 55)")
+)
+```
+
+```{r variables}
+# Build the analysis variables.
+build_vars <- function(df) {
+  df %>%
+    mutate(
+      # Any service before September 2001. NA means "no"
+      pre911_any = coalesce(MLPB, 0) == 1 | coalesce(MLPCD, 0) == 1 | coalesce(MLPE, 0) == 1 |
+                   coalesce(MLPFG, 0) == 1 | coalesce(MLPHJ, 0) == 1 | coalesce(MLPIK, 0) == 1,
+      post911 = coalesce(MLPA, 0) == 1,
+
+      # Four groups. Non-veteran is listed first because it is the reference.
+      group = case_when(
+        MIL == 4                    ~ "Non-veteran",
+        post911 & !pre911_any       ~ "Post-9/11 only",
+        post911 &  pre911_any       ~ "Both eras",
+        !post911 & pre911_any       ~ "Pre-9/11 only"
+      ),
+      group = factor(group, levels = c("Non-veteran", "Post-9/11 only", "Both eras", "Pre-9/11 only")),
+
+      # 10-year age bands
+      age_band = cut(AGEP, breaks = c(25, 35, 45, 55, 65), right = FALSE,
+                     labels = c("25-34", "35-44", "45-54", "55-64")),
+
+      sex = factor(SEX, levels = c(1, 2), labels = c("Male", "Female")),
+
+      # Race/ethnicity: Hispanic of any race first, then non-Hispanic race groups.
+      race_eth = case_when(
+        HISP > 1   ~ "Hispanic",
+        RAC1P == 1 ~ "NH White",
+        RAC1P == 2 ~ "NH Black",
+        RAC1P == 6 ~ "NH Asian",
+        TRUE       ~ "NH Other/Multiracial"
+      ),
+      race_eth = factor(race_eth, levels = c("NH White", "NH Black", "Hispanic", "NH Asian", "NH Other/Multiracial")),
+
+      educ = cut(SCHL, breaks = c(0, 17, 20, 21, 24),
+                 labels = c("HS or less", "Some college", "Bachelor's", "Graduate+")),
+
+      occ_major  = substr(SOCP, 1, 2),                      # SOC major group (first two digits)
+      disability = factor(DIS, levels = c(2, 1), labels = c("No", "Yes")),
+
+      wage_adj = as.numeric(WAGP) * (ADJINC / 1e6),         # 2024 dollars (as.numeric avoids integer overflow)
+      log_wage = log(wage_adj)
+    )
+}
+
+df <- build_vars(s6)
+
+# Stop if anyone is missing a group or a wage
+stopifnot(!any(is.na(df$group)), !any(is.na(df$log_wage)))
+```
+
+I used the 2024 American Community Survey 1-year Public Use Microdata Sample (PUMS) for Virginia from the Census Bureau (https://www.census.gov/programs-surveys/acs/microdata.html). Each row is one person. The file has `r fmt(nrow(raw))` people. After the restrictions in Table 1, I used `r fmt(nrow(df))` people, who represent about `r fmt(sum(df$PWGTP))` full-time, year-round wage earners in Virginia.
+
+```{r steps-table}
+kable(steps %>% mutate(n = fmt(n), pop = fmt(pop)),
+      col.names = c("Restriction (applied in order)", "People in sample", "Virginians represented (weighted)"),
+      caption = "Table 1. Number of people left after each restriction.")
+```
+
+I only kept U.S. citizens, which dropped `r fmt(nrow(s2) - nrow(s2c))` people. Non-citizens can get citizenship faster through military service, so almost all veterans are citizens (`r round(100 * mean(s2$CIT[s2$MIL == 2] != 5), 1)`% of veterans vs `r round(100 * mean(s2$CIT[s2$MIL == 4] != 5), 1)`% of non-veterans). Non-citizens are also different in ways that affect pay but have nothing to do with the military, like work authorization, language, and foreign credentials, so leaving them in would make the comparison less fair.
+
+I also dropped `r fmt(nrow(s4) - nrow(s5))` people (`r round(100 * (nrow(s4) - nrow(s5)) / nrow(s4), 1)`%) whose hourly wage (wages divided by hours per week times weeks worked) came out under $6.00, which is half of Virginia's 2024 minimum wage. That isn't realistic for someone working full-time all year, so these are probably reporting errors. I dropped the `r nrow(s5) - nrow(s6)` people in military occupations (SOC group 55) because there were too few to use, and I dropped them from the whole sample so every model has the same people.
+
+I kept imputed values (answers Census filled in when someone skipped a question) because dropping them would throw off the weights. The highest wages are top-coded by Census and I left them as they are.
+
+```{r group-band-counts}
+# Unweighted count in every group x age band cell. A cell needs at least 30 people
+cell_counts <- df %>%
+  count(group, age_band) %>%
+  tidyr::complete(group, age_band, fill = list(n = 0))
+
+cell_table <- cell_counts %>%
+  mutate(n = ifelse(n < 30, paste0(n, " *"), as.character(n))) %>%
+  tidyr::pivot_wider(names_from = age_band, values_from = n)
+
+group_totals <- df %>% group_by(group) %>% summarise(n = n(), pop = sum(PWGTP))
+
+kable(cell_table,
+      col.names = c("Group", "25-34", "35-44", "45-54", "55-64"),
+      caption = "Table 2. Number of people in each group and age band. * means fewer than 30 so I did not use it.")
+```
+
+```{r age-figure, fig.width = 8, fig.height = 4.5}
+# Weighted share of each group in each age band (each group's row adds to 100%)
+age_tab    <- xtabs(PWGTP ~ group + age_band, data = df)
+age_shares <- prop.table(age_tab, margin = 1) * 100
+
+barplot(age_shares, beside = TRUE, legend.text = TRUE,
+        args.legend = list(x = "topleft", bty = "n"),
+        ylim = c(0, 70),
+        xlab = "Age band (years)", ylab = "Percent of group (weighted)",
+        main = "Age distribution by group")
+```
+
+*Figure 1. Percent of each group in each age band (each group adds to 100%). Pre-9/11 and both-era veterans are mostly 45 and older and post-9/11 veterans are mostly younger, so comparing the groups without adjusting for age would mix up era and age.*
+
+## 3. What I did
+
+All of the analysis uses the final sample of `r fmt(nrow(df))` people.
+
+The outcome is the log of yearly wages in 2024 dollars. I used the log because wages are right-skewed and wage differences are usually in percent terms. A coefficient b means about a 100 x (e^b - 1) percent difference in wages. The ACS is not a simple random sample, so I used the person weights (PWGTP) for the estimates and the 80 replicate weights for the standard errors, using the survey package.
+
+I tested two kinds of hypotheses at alpha = 0.05 (two-sided). First, for each veteran group, H0: their wages are the same as non-veterans of the same age, sex, and race/ethnicity, and H1: they are different. Second, H0: the post-9/11 and pre-9/11 gaps are the same, and H1: they are different. These are t-tests on the coefficients. A 95% confidence interval that does not include 0 means p < 0.05, so I report both. If I fail to reject H0, that does not prove there is no gap, it just means the data can't tell it apart from 0.
+
+I ran three regression models. All three compare each veteran group to non-veterans and control for age band, sex, and race/ethnicity:
+
+1. Base model: how do veterans' wages compare overall?
+2. Adding education: how do they compare for people with the same education? If the GI Bill raised wages through college, this model takes that out, so I don't use it as the main result.
+3. Adding education, occupation (22 major groups), and disability: how do they compare for people with the same education, the same type of job, and the same disability status? Occupation and disability might be caused by military service, so this answers a narrower question.
+
+The models above assume each group's gap is the same at every age. To check this I also ran the base model separately in each 10-year age band, only using cells with at least 30 people. To compare eras, I looked at the difference between the post-9/11 and pre-9/11 gaps in the 45-54 band, because that is the only band where both groups have at least 30 people, so age can't explain the difference. I also show the version with all ages pooled together.
+
+For a robustness check I planned ahead of time to rerun the base model using total earnings (PERNP) instead of wages, which puts the self-employed back in. To check the model I looked at the residuals against the fitted values and at Cook's distance.
+
+Things I thought about but did not use: age as a curve instead of age bands, hours worked as a control instead of only keeping full-time workers, keeping non-citizens, and a lower wage cutoff of $3.63 (half the federal minimum wage). The reasons are in Section 2 and in the decisions log in the repository.
+
+```{r design}
+# Survey design with the 80 replicate weights (successive difference replication).
+# Point estimates use PWGTP; standard errors come from re-estimating with each
+# replicate weight and measuring how much the estimates move.
+make_design <- function(d) {
+  svrepdesign(data = d, weights = ~PWGTP, repweights = "PWGTP[0-9]+",
+              type = "JK1", scale = 4/80, rscales = rep(1, 80), mse = TRUE)
+}
+des <- make_design(df)
+```
+
+```{r models}
+# Three models, each adding controls that may be results of service.
+# Model 1: overall gap, comparing people of the same age, sex and race/ethnicity
+m1 <- svyglm(log_wage ~ group + age_band + sex + race_eth, design = des)
+
+# Model 2: adds education (a possible channel for the GI Bill)
+m2 <- svyglm(log_wage ~ group + age_band + sex + race_eth + educ, design = des)
+
+# Model 3: adds occupation and disability (also possible results of service)
+m3 <- svyglm(log_wage ~ group + age_band + sex + race_eth + educ + occ_major + disability,
+             design = des)
+
+# Turn each veteran group's log coefficient into a percent gap with a 95% interval.
+# Percent gap = 100 * (exp(b) - 1); the interval endpoints are transformed the same way.
+group_gaps <- function(m, label) {
+  rows <- grep("^group", names(coef(m)))
+  ci   <- confint(m)[rows, , drop = FALSE]
+  p    <- summary(m)$coefficients[rows, "Pr(>|t|)"]
+  data.frame(model = label,
+             group = sub("^group", "", names(coef(m))[rows]),
+             b     = coef(m)[rows],
+             pct   = 100 * (exp(coef(m)[rows]) - 1),
+             lo    = 100 * (exp(ci[, 1]) - 1),
+             hi    = 100 * (exp(ci[, 2]) - 1),
+             p     = p,
+             row.names = NULL)
+}
+
+# p-values as text: "p < 0.001" or "p = 0.034"
+fmt_p <- function(p) ifelse(p < 0.001, "p < 0.001", sprintf("p = %.3f", p))
+
+# Writes a gap as text for the report, e.g. "11.4% (95% CI 6.0% to 17.2%)"
+show_gap <- function(tab, key, grp, col = "model") {
+  r <- tab[tab[[col]] == key & tab$group == grp, ]
+  sprintf("%.1f%% (95%% CI %.1f%% to %.1f%%, %s)", r$pct, r$lo, r$hi, fmt_p(r$p))
+}
+
+# Percent only, e.g. "11.4%"
+pct_of <- function(tab, key, grp, col = "model") {
+  sprintf("%.1f%%", tab$pct[tab[[col]] == key & tab$group == grp])
+}
+
+gaps <- rbind(group_gaps(m1, "1. Base"),
+              group_gaps(m2, "2. + education"),
+              group_gaps(m3, "3. + education, occupation, disability"))
+```
+
+```{r bands}
+# Gaps within each age band: a separate model in each band, so a group's gap
+# is not forced to be the same at every age. Only cells with 30 or more people
+# go into a band's model (rule fixed before results were examined).
+band_gaps <- list()
+for (b in levels(df$age_band)) {
+  in_band <- df$age_band == b
+  ok      <- names(which(table(df$group[in_band]) >= 30))
+  d_b     <- subset(des, age_band == b & group %in% ok)
+  d_b     <- update(d_b, group = droplevels(group))
+  m_b     <- svyglm(log_wage ~ group + sex + race_eth, design = d_b)
+  g       <- group_gaps(m_b, b)
+  g$n     <- as.vector(table(df$group[in_band])[g$group])
+  band_gaps[[b]] <- g
+}
+band_gaps <- do.call(rbind, band_gaps)
+names(band_gaps)[1] <- "age_band"
+```
+
+```{r era-contrast}
+# The era comparison: post-9/11 gap minus pre-9/11 gap.
+# Main version is inside the 45-54 band, the only band where both groups have 30+ people,
+# so age cannot explain the difference. The pooled version is shown for contrast.
+era_diff <- function(m, design) {
+  k  <- svycontrast(m, c("groupPost-9/11 only" = 1, "groupPre-9/11 only" = -1))
+  dfr <- m$df.residual                                  # same degrees of freedom as the model's intervals
+  tq <- qt(0.975, dfr)
+  e  <- as.numeric(coef(k)); se <- as.numeric(SE(k))
+  c(pct = 100 * (exp(e) - 1), lo = 100 * (exp(e - tq * se) - 1), hi = 100 * (exp(e + tq * se) - 1),
+    p = 2 * pt(-abs(e / se), dfr))
+}
+d45   <- update(subset(des, age_band == "45-54"), group = droplevels(group))
+m45   <- svyglm(log_wage ~ group + sex + race_eth, design = d45)
+era45 <- era_diff(m45, d45)
+era_pooled <- era_diff(m1, des)
+
+show_diff <- function(x) sprintf("%.1f%% (95%% CI %.1f%% to %.1f%%, %s)", x["pct"], x["lo"], x["hi"], fmt_p(x["p"]))
+```
+
+```{r robustness}
+# Robustness check (planned in advance): total earnings (PERNP, wages plus
+# self-employment) instead of wages, with every other rule the same.
+r4 <- s3 %>% filter(PERNP > 0)
+r5 <- r4 %>% filter(as.numeric(PERNP) * (ADJINC / 1e6) / (WKHP * WKWN) >= 6)
+r6 <- r5 %>% filter(!(substr(SOCP, 1, 2) %in% "55"))
+df_r <- build_vars(r6)
+df_r$log_earn <- log(as.numeric(df_r$PERNP) * (df_r$ADJINC / 1e6))
+des_r <- make_design(df_r)
+m1_r  <- svyglm(log_earn ~ group + age_band + sex + race_eth, design = des_r)
+gaps_r <- group_gaps(m1_r, "Base, total earnings")
+```
+
+```{r diagnostics}
+# Model checks. A weighted lm() gives the same coefficients as svyglm(),
+# and its residuals, fitted values and Cook's distances are what we check.
+lm1 <- lm(log_wage ~ group + age_band + sex + race_eth, data = df, weights = PWGTP)
+lm3 <- lm(log_wage ~ group + age_band + sex + race_eth + educ + occ_major + disability,
+          data = df, weights = PWGTP)
+stopifnot(all.equal(coef(lm1), coef(m1)))
+
+# Residual spread within thirds of the fitted values (roughly equal = constant variance)
+spread <- rbind(model_1 = tapply(resid(lm1), cut(fitted(lm1), 3), sd),
+                model_3 = tapply(resid(lm3), cut(fitted(lm3), 3), sd))
+max_cook <- c(model_1 = max(cooks.distance(lm1)), model_3 = max(cooks.distance(lm3)))
+```
+
+```{r resid-plot, fig.width = 8, fig.height = 4}
+par(mfrow = c(1, 2))
+plot(fitted(lm1), resid(lm1), pch = 19, col = rgb(0, 0, 0, 0.1),
+     xlab = "Fitted log wage", ylab = "Residual", main = "Model 1 (base)")
+abline(h = 0, lty = 2)
+plot(fitted(lm3), resid(lm3), pch = 19, col = rgb(0, 0, 0, 0.1),
+     xlab = "Fitted log wage", ylab = "Residual", main = "Model 3 (all controls)")
+abline(h = 0, lty = 2)
+```
+
+*Figure 2. Residuals vs fitted values. The spread is about the same across the fitted values (residual SD `r paste(sprintf("%.2f", spread["model_1", ]), collapse = ", ")` across the lower, middle, and upper third in the base model and `r paste(sprintf("%.2f", spread["model_3", ]), collapse = ", ")` in model 3). The largest Cook's distance is `r sprintf("%.3f", max_cook["model_1"])` (base) and `r sprintf("%.3f", max_cook["model_3"])` (model 3), well under 1, so no single person is driving the results. The diagonal line at the top is the top-coded wages.*
+
+## 4. What I found
+
+```{r table-pooled}
+gap_text <- function(tab) sprintf("%.1f (%.1f to %.1f)", tab$pct, tab$lo, tab$hi)
+gap_text_p <- function(tab) paste0(gap_text(tab), ", ", fmt_p(tab$p))
+pooled <- data.frame(Group = unique(gaps$group),
+                     m1 = gap_text_p(gaps[gaps$model == "1. Base", ]),
+                     m2 = gap_text_p(gaps[gaps$model == "2. + education", ]),
+                     m3 = gap_text_p(gaps[gaps$model == "3. + education, occupation, disability", ]))
+kable(pooled,
+      col.names = c("Group", "1. Base", "2. + education", "3. + education, occupation, disability"),
+      caption = "Table 3. Percent wage gap compared to non-veterans, with 95% CI and p-value.")
+```
+
+All three veteran groups earn more than non-veterans in every model (Table 3, all p < 0.05). In the base model, both-era veterans have the biggest gap (`r pct_of(gaps, "1. Base", "Both eras")`), then post-9/11 (`r pct_of(gaps, "1. Base", "Post-9/11 only")`) and pre-9/11 (`r pct_of(gaps, "1. Base", "Pre-9/11 only")`) veterans. When I add education, the post-9/11 and both-era gaps get smaller but the pre-9/11 gap doesn't. When I also add occupation and disability, all three gaps are about `r round(mean(gaps$pct[gaps$model == "3. + education, occupation, disability"]))`%. So part of the gap goes along with veterans having different education and jobs, but a smaller gap is still there for people with the same education and type of job.
+
+```{r table-bands}
+band_table <- data.frame(`Age band` = band_gaps$age_band, Group = band_gaps$group,
+                         People = band_gaps$n, `Gap, % (95% CI)` = gap_text(band_gaps),
+                         `p-value` = fmt_p(band_gaps$p), check.names = FALSE)
+kable(band_table, caption = "Table 4. Percent wage gap compared to non-veterans in each age band (only cells with 30+ people).")
+```
+
+```{r band-figure, fig.width = 8, fig.height = 4.5}
+pos  <- match(band_gaps$age_band, levels(df$age_band)) +
+        c("Post-9/11 only" = -0.2, "Both eras" = 0, "Pre-9/11 only" = 0.2)[band_gaps$group]
+shp  <- c("Post-9/11 only" = 16, "Both eras" = 17, "Pre-9/11 only" = 15)[band_gaps$group]
+plot(pos, band_gaps$pct, pch = shp, xlim = c(0.5, 4.5),
+     ylim = range(c(band_gaps$lo, band_gaps$hi)), xaxt = "n",
+     xlab = "Age band (years)", ylab = "Wage gap vs. non-veterans (%)",
+     main = "Wage gap by age band")
+axis(1, at = 1:4, labels = levels(df$age_band))
+segments(pos, band_gaps$lo, pos, band_gaps$hi)
+abline(h = 0, lty = 2)
+legend("topleft", legend = c("Post-9/11 only", "Both eras", "Pre-9/11 only"),
+       pch = c(16, 17, 15), bty = "n")
+```
+
+*Figure 3. Wage gap compared to non-veterans in each age band, with 95% CIs. 45-54 is the only band with all three veteran groups, and there the post-9/11 and pre-9/11 gaps are far apart. The smaller groups have wide CIs.*
+
+In the 45-54 band, which is the only band with all three groups, the gap is `r pct_of(band_gaps, "45-54", "Post-9/11 only", "age_band")` for post-9/11, `r pct_of(band_gaps, "45-54", "Both eras", "age_band")` for both-era, and `r pct_of(band_gaps, "45-54", "Pre-9/11 only", "age_band")` for pre-9/11 veterans (Table 4, Figure 3).
+
+In 45-54, post-9/11 veterans earn `r show_diff(era45)` more than pre-9/11 veterans, so I reject H0 that the gaps are the same. The CI is wide because there are only `r band_gaps$n[band_gaps$age_band == "45-54" & band_gaps$group == "Post-9/11 only"]` post-9/11 veterans in that band. When all ages are pooled the difference is `r show_diff(era_pooled)` and I fail to reject H0, because pooling mixes groups that are different ages.
+
+For the robustness check, using total earnings instead of wages (`r fmt(nrow(df_r))` people), each base model gap changes by less than `r ceiling(max(abs(gaps_r$pct - gaps$pct[gaps$model == "1. Base"])))` percentage point, so leaving out the self-employed didn't change the results.
+
+## 5. What the analysis does and does not support
+
+*[Part 3]*
+
+## AI disclosure
+
+*[Part 3]*
+
+## References
+
+- U.S. Census Bureau. 2024 American Community Survey 1-year Public Use Microdata Sample, Virginia person file. https://www.census.gov/programs-surveys/acs/microdata.html
+- Lumley, T. `survey`: analysis of complex survey samples. R package. Used for the replicate-weight standard errors, which this course did not cover.
